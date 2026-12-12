@@ -43,21 +43,23 @@ btcmine-diff 是一个纯前端静态网站，基于供需均衡经济学模型�
   - 价格路径（线性/先涨后平/先平后涨/冲高回落）
   - 电费（$/kWh）
   - ASIC 效率（当前/年末 J/TH）
-  - 矿工利润率
+  - 目标电力毛利率
   - Epoch 最大增长率
   - 预测月数（3-24）
 - 输出：
   - 难度 + BTC 价格双轴图
   - 算力 + Hashprice 双轴图
-  - 逐 Epoch 数据表（日期/价格/难度/算力/Hashprice/ASIC 效率/矿工成本）
+  - 逐 Epoch 数据表（日期/价格/难度/算力/Hashprice/ASIC 效率/估算电力成本/BTC）
 
 ### 3.4 三情景对比分析
 
-| 情景 | BTC 终值倍数 | 价格路径 | Epoch 增长上限 | 手续费收入 |
+| 情景 | BTC 终值倍数 | 价格路径 | 每 Epoch 算力变动限制 | 每日手续费收入 |
 |------|------------|---------|-------------|----------|
-| 牛市 | 2.0x | front-loaded | 6%/epoch | $3M/day |
-| 基准 | 1.3x | linear | 4%/epoch | $1.5M/day |
-| 熊市 | 0.6x | front-loaded | 2%/epoch | $0.5M/day |
+| 牛市 | 2.0x | front-loaded | +6% / −3% | $3M |
+| 基准 | 1.3x | linear | +4% / −5% | $1.5M |
+| 熊市 | 0.6x | front-loaded | +2% / −8% | $0.5M |
+
+三种情景共享 Epoch 0 的网络快照、币价和手续费假设（默认 $1.5M/日）。表中的情景参数从 Epoch 1 起生效。
 
 - 三线对比图（难度/算力/价格各一张）
 - 情景摘要卡片（终值、变化百分比）
@@ -144,18 +146,28 @@ daily_revenue = block_reward × 144 × btc_price + daily_fees
 
 **供给侧（单位算力日成本）**:
 ```
-cost_per_TH_day = asic_efficiency(J/TH) × 86400 / 1e9 × electricity_rate($/kWh)
+kWh_per_TH_day = asic_efficiency(J/TH) × 24 / 1000
+electricity_cost_per_TH_day = kWh_per_TH_day × electricity_rate($/kWh)
 ```
 
 **均衡算力（目标利润率下）**:
 ```
-equilibrium_hashrate = daily_revenue / (cost_per_TH_day / (1 - margin))
+equilibrium_hashrate(TH/s) = daily_revenue × (1 - target_margin) / electricity_cost_per_TH_day
 ```
 
-**难度转换（确定性映射）**:
+**预测难度（600 秒出块的近似映射，仅用于 Epoch 1 及以后）**:
 ```
 difficulty = hashrate(H/s) × 600 / 2^32
 ```
+
+Epoch 0 分别保留观测算力与链上难度，两者可因实际出块时间而偏离预测映射。离线时使用页面预设网络值作为起点。
+
+**电力成本与实际生产成本**：
+```
+electricity_cost_per_BTC = electricity_cost_per_TH_day × hashrate(TH/s) / (block_reward × 144)
+actual_production_cost_per_BTC = (实际电费 + 适用的非电运营费用 + 折旧) / 实际产币量
+```
+手续费计入网络收入，区块补贴用于估算新增产币量。目标电力毛利率仅用于均衡算力，默认 40%。页面展示估算电力成本；实际生产成本依赖账务和实际产币数据，当前未接入。
 
 ### 6.2 增长约束
 
@@ -166,6 +178,8 @@ hashrate[t] = clamp(equilibrium,
                      hashrate[t-1] × (1 + max_growth))
 ```
 - 默认 max_growth = +4%/epoch, max_decline = -5%/epoch
+- Epoch 1 的约束以 Epoch 0 实际算力为基数，此后逐期使用上一期算力。允许零增长、零下降；增长率须 ≥ 0，下降率须在 (-100%, 0%]，目标电力毛利率须在 [0%, 100%)。电价、效率和起始网络数值须为正。
+- 电价为零时该均衡式没有有限解，输入校验会提示错误。
 
 ### 6.3 价格路径插值
 
@@ -194,7 +208,7 @@ hashrate[t] = clamp(equilibrium,
 | electricityRate | $0.055/kWh | 全球加权平均电价 |
 | asicEfficiencyNow | 21.5 J/TH | 当前矿机舰队效率 |
 | asicEfficiencyEnd | 15.0 J/TH | 年末预期效率 |
-| minerMargin | 40% | 含 capex/托管/运营 |
+| minerMargin | 40% | 均衡点扣除电力成本后的目标剩余比例 |
 | dailyFeesUSD | $1.5M | 日均手续费收入 |
 | forecastMonths | 12 | 预测期 |
 
@@ -244,6 +258,8 @@ hashrate[t] = clamp(equilibrium,
 ---
 
 ## 9. Success Criteria
+
+本地模型回归测试使用 Node.js 18+，运行 `node --test tests/model.test.js`。用固定输入验证单位换算、网络锚点、情景、约束与减半边界。
 
 | 指标 | 目标 | 衡量方式 |
 |------|------|---------|

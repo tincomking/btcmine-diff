@@ -4,7 +4,7 @@
  *
  * Core logic:
  *   BTC price × block_reward × blocks_per_day = daily_revenue
- *   daily_revenue / electricity_cost_per_TH = equilibrium_hashrate
+ *   daily_revenue × (1 - target_margin) / daily_electricity_cost_per_TH = equilibrium_hashrate
  *   hashrate → difficulty (deterministic mapping)
  */
 
@@ -15,7 +15,7 @@ const DifficultyModel = (() => {
   const BLOCKS_PER_EPOCH = 2016;
   const EPOCH_DAYS = BLOCKS_PER_EPOCH / BLOCKS_PER_DAY; // ~14 days
   const EPOCHS_PER_YEAR = 365.25 / EPOCH_DAYS;          // ~26.07
-  const SATS_PER_BTC = 1e8;
+  const KWH_IN_JOULES = 3_600_000;
 
   // Halving schedule (block heights)
   const HALVINGS = [
@@ -73,11 +73,10 @@ const DifficultyModel = (() => {
    *   daily_revenue_USD = block_reward × BLOCKS_PER_DAY × btc_price + daily_fees
    *
    * Supply side: Cost to operate 1 TH/s for a day
-   *   cost_per_TH_day = asic_efficiency(J/TH) × 3600 × 24 / 1e6 × electricity_rate($/kWh)
+   *   electricity_cost_per_TH_day = asic_efficiency(J/TH) × 86400 / 3600000 × electricity_rate($/kWh)
    *
-   * Equilibrium: miners enter/exit until marginal revenue = marginal cost
-   *   At equilibrium margin (e.g. 40% margin for capex/overhead):
-   *   equilibrium_hashrate = daily_revenue / (cost_per_TH_day / (1 - margin))
+   * At equilibrium, the modeled electricity share of revenue is 1 - target margin.
+   * Actual all-in production costs require separate non-electric cost data.
    *
    * But we use a growth-constrained version:
    *   hashrate can't jump instantly — constrained by ASIC manufacturing/deployment
@@ -88,31 +87,52 @@ const DifficultyModel = (() => {
       currentHashrateEH,   // EH/s
       currentBtcPrice,
       currentDate,
-      currentBlockHeight,
+      currentBlockHeight = CURRENT_BLOCK_HEIGHT,
       // Scenario parameters
       btcPriceEnd,         // BTC price at end of forecast
       btcPricePath,        // 'linear', 'front-loaded', 'back-loaded'
       electricityRate,     // $/kWh global average
       asicEfficiencyNow,   // J/TH current fleet average
       asicEfficiencyEnd,   // J/TH end of forecast (improving)
-      dailyFeesUSD,        // average daily fee revenue
-      minerMargin,         // operating margin target (0.3-0.5)
+      dailyFeesUSD = 0,    // scenario daily fees
+      initialDailyFeesUSD = dailyFeesUSD,
+      minerMargin,         // target share of revenue remaining after electricity
       maxEpochGrowth,      // max hashrate growth per epoch (e.g. 0.05 = 5%)
       maxEpochDecline,     // max hashrate decline per epoch (e.g. -0.08)
       forecastMonths,      // how many months to forecast
     } = params;
 
+    const startDate = new Date(currentDate);
+    const positiveInputs = { currentDifficulty, currentHashrateEH, currentBtcPrice, btcPriceEnd,
+      electricityRate, asicEfficiencyNow, asicEfficiencyEnd };
+    for (const [name, value] of Object.entries(positiveInputs)) {
+      if (!Number.isFinite(value) || value <= 0) throw new RangeError(`${name} must be positive and finite`);
+    }
+    if (!Number.isFinite(startDate.getTime()) || !Number.isInteger(currentBlockHeight) || currentBlockHeight < 0) {
+      throw new RangeError('A valid date and nonnegative integer block height are required');
+    }
+    if (!Number.isFinite(forecastMonths) || forecastMonths < 0 || forecastMonths > 24) {
+      throw new RangeError('forecastMonths must be between 0 and 24');
+    }
+    if (!Number.isFinite(minerMargin) || minerMargin < 0 || minerMargin >= 1) {
+      throw new RangeError('minerMargin must be in [0, 1)');
+    }
+    if (!Number.isFinite(maxEpochGrowth) || maxEpochGrowth < 0 ||
+        !Number.isFinite(maxEpochDecline) || maxEpochDecline <= -1 || maxEpochDecline > 0) {
+      throw new RangeError('Growth must be nonnegative and decline must be in (-1, 0]');
+    }
+    if (![dailyFeesUSD, initialDailyFeesUSD].every(fees => Number.isFinite(fees) && fees >= 0)) {
+      throw new RangeError('Daily fees must be nonnegative and finite');
+    }
+
     const results = [];
     const totalEpochs = Math.ceil(forecastMonths * 30.44 / EPOCH_DAYS);
-    const startDate = new Date(currentDate);
-
     let hashrate = currentHashrateEH * 1e6; // convert to TH/s
     let difficulty = currentDifficulty;
-    let blockHeight = currentBlockHeight || CURRENT_BLOCK_HEIGHT;
 
     for (let i = 0; i <= totalEpochs; i++) {
       const epochDate = new Date(startDate.getTime() + i * EPOCH_DAYS * 86400000);
-      const progress = i / totalEpochs; // 0 to 1
+      const progress = totalEpochs === 0 ? 0 : i / totalEpochs;
 
       // Interpolate BTC price along chosen path
       const btcPrice = interpolatePrice(currentBtcPrice, btcPriceEnd, progress, btcPricePath);
@@ -121,48 +141,44 @@ const DifficultyModel = (() => {
       const asicEfficiency = asicEfficiencyNow + (asicEfficiencyEnd - asicEfficiencyNow) * progress;
 
       // Block reward at this height
-      blockHeight = blockHeightAtDate(epochDate, currentBlockHeight || CURRENT_BLOCK_HEIGHT, startDate);
+      const blockHeight = blockHeightAtDate(epochDate, currentBlockHeight, startDate);
       const blockReward = getBlockReward(blockHeight);
 
       // Daily revenue (USD)
-      const dailyRevenue = blockReward * BLOCKS_PER_DAY * btcPrice + (dailyFeesUSD || 0);
+      const dailyRevenue = blockReward * BLOCKS_PER_DAY * btcPrice +
+        (i === 0 ? initialDailyFeesUSD : dailyFeesUSD);
 
       // Cost per TH/s per day
-      // J/TH × seconds_per_day / 1e6 = MWh per TH per day → × electricity rate
-      const costPerTHDay = asicEfficiency * 86400 / 1e9 * electricityRate; // kWh × rate
+      // At 1 TH/s, J/TH is numerically equal to watts (J/s).
+      const electricityCostPerTHDay = asicEfficiency * 86400 / KWH_IN_JOULES * electricityRate;
 
-      // Equilibrium hashrate (TH/s) — where marginal miner breaks even
-      const equilibriumHashrate = dailyRevenue / (costPerTHDay / (1 - minerMargin));
+      const equilibriumHashrate = dailyRevenue * (1 - minerMargin) / electricityCostPerTHDay;
 
       // Constrained hashrate — can't grow/shrink faster than deployment allows
-      let targetHashrate = equilibriumHashrate;
       if (i > 0) {
         const maxUp = hashrate * (1 + maxEpochGrowth);
         const maxDown = hashrate * (1 + maxEpochDecline);
-        targetHashrate = Math.max(maxDown, Math.min(maxUp, equilibriumHashrate));
+        hashrate = Math.max(maxDown, Math.min(maxUp, equilibriumHashrate));
+        difficulty = hashrateToDifficulty(hashrate);
       }
 
-      hashrate = targetHashrate;
-      difficulty = hashrateToDifficulty(hashrate);
-
-      const hashrateEH = hashrate / 1e6;
       // Hashprice: daily revenue per TH/s (USD)
       const hashprice = dailyRevenue / hashrate;
-      // Miner cost per BTC
-      const costPerBTC = costPerTHDay * hashrate / (blockReward * BLOCKS_PER_DAY) / (1 - minerMargin);
+      const electricityCostPerBTC = electricityCostPerTHDay * hashrate / (blockReward * BLOCKS_PER_DAY);
 
       results.push({
         epoch: i,
         date: epochDate,
         dateStr: epochDate.toISOString().split('T')[0],
-        btcPrice: Math.round(btcPrice),
+        btcPrice,
         blockReward,
         difficulty: difficulty,
         difficultyT: difficulty / 1e12,
-        hashrateEH: Math.round(hashrateEH * 100) / 100,
+        hashrateEH: i === 0 ? currentHashrateEH : hashrate / 1e6,
         hashprice: Math.round(hashprice * 10000) / 10000,
         asicEfficiency: Math.round(asicEfficiency * 10) / 10,
-        costPerBTC: Math.round(costPerBTC),
+        electricityCostPerTHDay,
+        electricityCostPerBTC,
         dailyRevenue: Math.round(dailyRevenue),
         equilibriumEH: Math.round(equilibriumHashrate / 1e6 * 100) / 100,
         minerMargin,
@@ -200,6 +216,7 @@ const DifficultyModel = (() => {
    * Generate multi-scenario forecast
    */
   function multiScenario(baseParams) {
+    const initialDailyFeesUSD = baseParams.initialDailyFeesUSD ?? baseParams.dailyFeesUSD ?? 1500000;
     const scenarios = {
       bull: {
         ...baseParams,
@@ -239,7 +256,7 @@ const DifficultyModel = (() => {
     const results = {};
     for (const [key, params] of Object.entries(scenarios)) {
       results[key] = {
-        data: runForecast(params),
+        data: runForecast({ ...params, initialDailyFeesUSD }),
         label: params.label,
         labelEn: params.labelEn,
         color: params.color,

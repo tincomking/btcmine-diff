@@ -70,7 +70,12 @@
     lblElectricity: { zh: '电费 ($/kWh)', en: 'Electricity ($/kWh)' },
     lblAsicNow: { zh: '当前 ASIC 效率 (J/TH)', en: 'Current ASIC Efficiency (J/TH)' },
     lblAsicEnd: { zh: '年末 ASIC 效率 (J/TH)', en: 'Year-End ASIC Efficiency (J/TH)' },
-    lblMargin: { zh: '矿工利润率', en: 'Miner Margin' },
+    lblMargin: { zh: '目标电力毛利率', en: 'Target Margin After Electricity' },
+    forecastElectricityCost: { zh: '电力成本/BTC', en: 'Electricity Cost/BTC' },
+    forecastCostNote: {
+      zh: '电力成本按模型估算。实际生产成本还需矿场账单、非电成本和实际产币量。',
+      en: 'Electricity cost is modeled. Actual production cost requires site bills, non-power costs and actual BTC output.'
+    },
     lblMaxGrowth: { zh: 'Epoch 最大增长率', en: 'Max Epoch Growth' },
     lblMonths: { zh: '预测月数', en: 'Forecast Months' },
     chartFcTitle: { zh: '难度预测曲线', en: 'Difficulty Forecast Curve' },
@@ -279,35 +284,49 @@
   // ── Forecast ────────────────────────────────────────────
   document.getElementById('btnRunForecast').addEventListener('click', runCustomForecast);
 
+  const networkStats = data && data.networkStats;
+  const networkSnapshot = {
+    currentDifficulty: Number(networkStats?.difficulty) > 0 ? Number(networkStats.difficulty) : 144e12,
+    currentHashrateEH: Number(networkStats?.hashrateEH) > 0 ? Number(networkStats.hashrateEH) : 950,
+    currentBlockHeight: Number(networkStats?.blockHeight) > 0 ? Number(networkStats.blockHeight) : 939000,
+    currentDate: new Date(),
+  };
+
   function getParams() {
-    const ns = data && data.networkStats;
     const price = data && data.btcPrice;
+    function readNumber(id, fallback) {
+      const input = document.getElementById(id);
+      if (input.validity.badInput) throw new RangeError(input.validationMessage);
+      return Number.isNaN(input.valueAsNumber) ? fallback : input.valueAsNumber;
+    }
     return {
-      currentDifficulty: ns ? ns.difficulty : 144e12,
-      currentHashrateEH: ns ? ns.hashrateEH : 950,
-      currentBtcPrice: parseFloat(document.getElementById('paramBtcPrice').value) || (price ? price.price : 69000),
-      currentDate: new Date(),
-      currentBlockHeight: ns ? ns.blockHeight : 939000,
-      btcPriceEnd: parseFloat(document.getElementById('paramBtcPriceEnd').value) || 120000,
+      ...networkSnapshot,
+      currentBtcPrice: readNumber('paramBtcPrice', price ? price.price : 69000),
+      btcPriceEnd: readNumber('paramBtcPriceEnd', 120000),
       btcPricePath: document.getElementById('paramPricePath').value,
-      electricityRate: parseFloat(document.getElementById('paramElectricity').value) || 0.055,
-      asicEfficiencyNow: parseFloat(document.getElementById('paramAsicNow').value) || 21.5,
-      asicEfficiencyEnd: parseFloat(document.getElementById('paramAsicEnd').value) || 15.0,
-      minerMargin: parseFloat(document.getElementById('paramMargin').value) || 0.40,
-      maxEpochGrowth: parseFloat(document.getElementById('paramMaxGrowth').value) || 0.04,
+      electricityRate: readNumber('paramElectricity', 0.055),
+      asicEfficiencyNow: readNumber('paramAsicNow', 21.5),
+      asicEfficiencyEnd: readNumber('paramAsicEnd', 15.0),
+      minerMargin: readNumber('paramMargin', 0.40),
+      maxEpochGrowth: readNumber('paramMaxGrowth', 0.04),
       maxEpochDecline: -0.05,
-      forecastMonths: parseInt(document.getElementById('paramMonths').value) || 12,
+      forecastMonths: readNumber('paramMonths', 12),
       dailyFeesUSD: 1500000,
     };
   }
 
   function runCustomForecast() {
+    const error = document.getElementById('forecastError');
+    error.textContent = '';
     try {
       const params = getParams();
       const result = DifficultyModel.runForecast(params);
       renderForecastCharts(result);
       renderForecastTable(result);
-    } catch (e) { console.error('[App] Forecast error:', e); }
+    } catch (e) {
+      error.textContent = e.message;
+      console.error('[App] Forecast error:', e);
+    }
   }
 
   function renderForecastCharts(result) {
@@ -449,7 +468,7 @@
         <td>${r.hashrateEH.toFixed(1)}</td>
         <td>$${r.hashprice.toFixed(4)}</td>
         <td>${r.asicEfficiency} J/TH</td>
-        <td>$${fmt(r.costPerBTC)}</td>
+        <td>$${fmt(r.electricityCostPerBTC)}</td>
       </tr>
     `).join('');
   }
@@ -457,14 +476,10 @@
   // ── Scenarios ───────────────────────────────────────────
   function runScenarios() {
     try {
-      const ns = data && data.networkStats;
       const price = data && data.btcPrice;
       const baseParams = {
-        currentDifficulty: ns ? ns.difficulty : 144e12,
-        currentHashrateEH: ns ? ns.hashrateEH : 950,
+        ...networkSnapshot,
         currentBtcPrice: price ? price.price : 69000,
-        currentDate: new Date(),
-        currentBlockHeight: ns ? ns.blockHeight : 939000,
         electricityRate: 0.055,
         asicEfficiencyNow: 21.5,
         asicEfficiencyEnd: 15.0,
@@ -617,7 +632,7 @@
       { label: { zh: '算力终值', en: 'End Hashrate' }, key: 'hashrateEH', fmt: v => v.toFixed(0) + ' EH/s' },
       { label: { zh: 'Hashprice', en: 'Hashprice' }, key: 'hashprice', fmt: v => '$' + v.toFixed(4) },
       { label: { zh: 'ASIC 效率', en: 'ASIC Efficiency' }, key: 'asicEfficiency', fmt: v => v + ' J/TH' },
-      { label: { zh: '矿工成本/BTC', en: 'Miner Cost/BTC' }, key: 'costPerBTC', fmt: v => '$' + fmt(v) },
+      { label: i18n.forecastElectricityCost, key: 'electricityCostPerBTC', fmt: v => '$' + fmt(v) },
     ];
     tbody.innerHTML = metrics.map(m => {
       const bull = scenarioResults.bull.data.at(-1);
